@@ -291,12 +291,155 @@ enum MemosTheme: String, CaseIterable {
     """
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+/// 轻量级更新检查器：读取公开 app-updates 清单（versions.json）
+final class MemosUpdateChecker {
+    static let shared = MemosUpdateChecker()
+
+    private let appKey = "MemosApp"
+    private let manifestURL = URL(string: "https://raw.githubusercontent.com/Bart222333/app-updates/main/versions.json")!
+    private let lastCheckKey = "MemosApp.UpdateChecker.lastCheckTimestamp"
+    private let autoCheckInterval: TimeInterval = 24 * 60 * 60
+    private var isChecking = false
+
+    private struct Manifest: Decodable {
+        let apps: [String: AppRelease]
+    }
+
+    struct AppRelease: Decodable {
+        let version: String
+        let build: Int?
+        let release_date: String?
+        let notes: String?
+        let download_url: String?
+    }
+
+    var currentVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+    }
+
+    var currentBuild: Int {
+        let raw = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        return Int(raw) ?? 1
+    }
+
+    func checkInBackgroundIfNeeded() {
+        let last = UserDefaults.standard.double(forKey: lastCheckKey)
+        if last > 0, Date().timeIntervalSince1970 - last < autoCheckInterval { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+            self?.check(interactive: false)
+        }
+    }
+
+    func check(interactive: Bool) {
+        guard !isChecking else { return }
+        isChecking = true
+
+        var req = URLRequest(url: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.setValue("MemosApp/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isChecking = false
+
+                if let error {
+                    if interactive {
+                        self.showAlert(title: "检查更新失败", message: "无法连接更新服务器：\(error.localizedDescription)")
+                    }
+                    return
+                }
+                guard let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      let data,
+                      let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
+                      let latest = manifest.apps[self.appKey] else {
+                    if interactive {
+                        self.showAlert(title: "检查更新失败", message: "更新清单格式异常或暂不可用，请稍后重试。")
+                    }
+                    return
+                }
+
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: self.lastCheckKey)
+
+                if Self.isNewer(remoteVersion: latest.version, remoteBuild: latest.build ?? 0,
+                                localVersion: self.currentVersion, localBuild: self.currentBuild) {
+                    self.showUpdateAlert(latest)
+                } else if interactive {
+                    self.showAlert(title: "已是最新版本", message: "当前 Memos v\(self.currentVersion) 已是最新版本。")
+                }
+            }
+        }.resume()
+    }
+
+    private static func isNewer(remoteVersion: String, remoteBuild: Int, localVersion: String, localBuild: Int) -> Bool {
+        func normalize(_ raw: String) -> [Int] {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasPrefix("v") || s.hasPrefix("V") { s.removeFirst() }
+            let core = s.split(separator: "-", maxSplits: 1).first.map(String.init) ?? s
+            var parts = core.split(separator: ".").map { Int($0) ?? 0 }
+            while parts.count > 1 && parts.last == 0 { parts.removeLast() }
+            return parts.isEmpty ? [0] : parts
+        }
+        let r = normalize(remoteVersion)
+        let l = normalize(localVersion)
+        for i in 0..<max(r.count, l.count) {
+            let rv = i < r.count ? r[i] : 0
+            let lv = i < l.count ? l[i] : 0
+            if rv != lv { return rv > lv }
+        }
+        return remoteBuild > localBuild
+    }
+
+    private func showUpdateAlert(_ release: AppRelease) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "发现 Memos 新版本 v\(release.version)"
+        var details = "当前版本：v\(currentVersion)\n最新版本：v\(release.version)"
+        if let date = release.release_date, !date.isEmpty { details += "（\(date)）" }
+        if let notes = release.notes, !notes.isEmpty { details += "\n\n更新内容：\n\(notes)" }
+        alert.informativeText = details
+        alert.addButton(withTitle: "前往下载")
+        alert.addButton(withTitle: "稍后再说")
+        if alert.runModal() == .alertFirstButtonReturn,
+           let urlStr = release.download_url, let url = URL(string: urlStr) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func showAlert(title: String, message: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
     var window: NSWindow!
     var webView: WKWebView!
     var themeMenuItems: [MemosTheme: NSMenuItem] = [:]
-    let homeURL = URL(string: "http://192.168.5.99:5230/")!
-    let themeKey = "MemosAppTheme"
+
+    private let defaultServerURLString = "http://192.168.5.99:5230/"
+    private let serverURLKey = "MemosAppServerURL"
+    private let themeKey = "MemosAppTheme"
+    private let pageZoomKey = "MemosAppPageZoom"
+
+    var homeURL: URL {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: serverURLKey),
+               let url = Self.validatedServerURL(from: raw) {
+                return url
+            }
+            return URL(string: defaultServerURLString)!
+        }
+        set {
+            UserDefaults.standard.set(newValue.absoluteString, forKey: serverURLKey)
+        }
+    }
 
     var currentTheme: MemosTheme {
         get {
@@ -313,6 +456,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
+    private static func validatedServerURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
@@ -320,8 +475,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
 
         webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.setValue(false, forKey: "drawsBackground")
+
+        let savedZoom = UserDefaults.standard.double(forKey: pageZoomKey)
+        if savedZoom >= 0.5 && savedZoom <= 2.5 {
+            webView.pageZoom = savedZoom
+        }
 
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: 800),
@@ -348,6 +509,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
 
         webView.load(URLRequest(url: homeURL))
         buildMenu()
+        MemosUpdateChecker.shared.checkInBackgroundIfNeeded()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
+        return true
     }
 
     private func makeThemeJS(for theme: MemosTheme) -> String {
@@ -411,17 +581,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         applyTheme(theme)
     }
 
+    @objc func configureServerURL() {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "设置 Memos 服务器地址"
+        alert.informativeText = "请输入完整的 http:// 或 https:// 地址（修改后立即生效）："
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        field.stringValue = homeURL.absoluteString
+        field.placeholderString = defaultServerURLString
+        alert.accessoryView = field
+        alert.addButton(withTitle: "保存并连接")
+        alert.addButton(withTitle: "恢复默认")
+        alert.addButton(withTitle: "取消")
+
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            guard let url = Self.validatedServerURL(from: field.stringValue) else {
+                let err = NSAlert()
+                err.alertStyle = .warning
+                err.messageText = "地址格式无效"
+                err.informativeText = "请输入合法的 http:// 或 https:// 服务器地址。"
+                err.addButton(withTitle: "好")
+                err.runModal()
+                return
+            }
+            homeURL = url
+            webView.load(URLRequest(url: url))
+        } else if resp == .alertSecondButtonReturn {
+            let defURL = URL(string: defaultServerURLString)!
+            homeURL = defURL
+            webView.load(URLRequest(url: defURL))
+        }
+    }
+
+    @objc func checkForUpdates() {
+        MemosUpdateChecker.shared.check(interactive: true)
+    }
+
+    @objc func zoomIn() {
+        webView.pageZoom = min(2.5, (webView.pageZoom + 0.1).roundedToTenth)
+        UserDefaults.standard.set(webView.pageZoom, forKey: pageZoomKey)
+    }
+
+    @objc func zoomOut() {
+        webView.pageZoom = max(0.5, (webView.pageZoom - 0.1).roundedToTenth)
+        UserDefaults.standard.set(webView.pageZoom, forKey: pageZoomKey)
+    }
+
+    @objc func resetZoom() {
+        webView.pageZoom = 1.0
+        UserDefaults.standard.set(1.0, forKey: pageZoomKey)
+    }
+
     func buildMenu() {
         let mainMenu = NSMenu()
 
+        // 应用菜单
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "关于 Memos", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let updItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "")
+        updItem.target = self
+        appMenu.addItem(updItem)
+        appMenu.addItem(.separator())
+        let srvItem = NSMenuItem(title: "设置服务器地址…", action: #selector(configureServerURL), keyEquivalent: ",")
+        srvItem.target = self
+        appMenu.addItem(srvItem)
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 Memos", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthers)
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 Memos", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
+        // 编辑菜单
         let editItem = NSMenuItem()
         mainMenu.addItem(editItem)
         let editMenu = NSMenu(title: "编辑")
@@ -434,15 +671,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
 
+        // 显示菜单
         let viewItem = NSMenuItem()
         mainMenu.addItem(viewItem)
         let viewMenu = NSMenu(title: "显示")
         let reload = NSMenuItem(title: "重新加载", action: #selector(reloadPage), keyEquivalent: "r")
         reload.target = self
         viewMenu.addItem(reload)
-        let home = NSMenuItem(title: "回到首页", action: #selector(goHome), keyEquivalent: "h")
+        let home = NSMenuItem(title: "回到首页", action: #selector(goHome), keyEquivalent: "H")
+        home.keyEquivalentModifierMask = [.command, .shift]
         home.target = self
         viewMenu.addItem(home)
+        viewMenu.addItem(.separator())
+        let zin = NSMenuItem(title: "放大", action: #selector(zoomIn), keyEquivalent: "+")
+        zin.target = self
+        viewMenu.addItem(zin)
+        let zout = NSMenuItem(title: "缩小", action: #selector(zoomOut), keyEquivalent: "-")
+        zout.target = self
+        viewMenu.addItem(zout)
+        let zreset = NSMenuItem(title: "实际大小", action: #selector(resetZoom), keyEquivalent: "0")
+        zreset.target = self
+        viewMenu.addItem(zreset)
         viewMenu.addItem(.separator())
 
         let themeRoot = NSMenuItem(title: "界面风格", action: nil, keyEquivalent: "")
@@ -459,16 +708,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         viewMenu.addItem(themeRoot)
         viewItem.submenu = viewMenu
 
+        // 窗口菜单
+        let windowItem = NSMenuItem()
+        mainMenu.addItem(windowItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowItem.submenu = windowMenu
+        NSApp.windowsMenu = windowMenu
+
         NSApp.mainMenu = mainMenu
     }
 
-    @objc func reloadPage() { webView.reload() }
-    @objc func goHome() { webView.load(URLRequest(url: homeURL)) }
+    @objc func reloadPage() {
+        if webView.url == nil || webView.url?.scheme == "about" {
+            webView.load(URLRequest(url: homeURL))
+        } else {
+            webView.reload()
+        }
+    }
+
+    @objc func goHome() {
+        webView.load(URLRequest(url: homeURL))
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    // MARK: - WKNavigationDelegate
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         webView.evaluateJavaScript(makeThemeJS(for: currentTheme), completionHandler: nil)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleLoadError(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleLoadError(error)
+    }
+
+    private func handleLoadError(_ error: Error) {
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
+        if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 { return } // Frame load interrupted (external link)
+
+        let escapedURL = Self.escapeHTML(homeURL.absoluteString)
+        let escapedMsg = Self.escapeHTML(error.localizedDescription)
+        let html = """
+        <!doctype html>
+        <html lang="zh-CN">
+        <head>
+        <meta charset="utf-8">
+        <style>
+          :root { color-scheme: light dark; }
+          body {
+            margin: 0; height: 100vh; display: flex; align-items: center; justify-content: center;
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+            background: transparent; color: #3a352f;
+          }
+          @media (prefers-color-scheme: dark) {
+            body { color: #d8d4cc; }
+            .card { background: rgba(255,255,255,0.06); border-color: rgba(255,255,255,0.12); }
+            .hint { color: #9a958c; }
+          }
+          .card {
+            max-width: 440px; padding: 28px 32px; border-radius: 16px;
+            background: rgba(255,255,255,0.72); border: 1px solid rgba(0,0,0,0.08);
+            box-shadow: 0 8px 28px rgba(0,0,0,0.06); text-align: center;
+          }
+          h2 { margin: 0 0 10px; font-size: 18px; font-weight: 600; }
+          p { margin: 6px 0; font-size: 13px; line-height: 1.6; word-break: break-all; }
+          .hint { color: #756e65; font-size: 12px; margin-top: 12px; }
+          .btn {
+            display: inline-block; margin-top: 18px; padding: 8px 20px; border-radius: 8px;
+            background: #6c782e; color: #fff; text-decoration: none; font-size: 13px; font-weight: 500;
+          }
+          .btn:hover { opacity: 0.9; }
+        </style>
+        </head>
+        <body>
+          <div class="card">
+            <h2>无法连接到 Memos 服务器</h2>
+            <p>地址：\(escapedURL)</p>
+            <p class="hint">\(escapedMsg)</p>
+            <a class="btn" href="\(escapedURL)">重新连接</a>
+            <p class="hint">按 ⌘R 重试，或按 ⌘, 修改服务器地址</p>
+          </div>
+        </body>
+        </html>
+        """
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    private static func escapeHTML(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
     // 外部链接用默认浏览器打开
@@ -476,12 +814,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if navigationAction.navigationType == .linkActivated,
            let url = navigationAction.request.url,
-           let host = url.host, host != "192.168.5.99" {
+           let host = url.host,
+           host.lowercased() != homeURL.host?.lowercased() {
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
         }
         decisionHandler(.allow)
+    }
+
+    // MARK: - WKUIDelegate（支持文件/图片上传、新标签外链与 JS 弹窗）
+
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.beginSheetModal(for: window) { response in
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if let host = url.host, host.lowercased() == homeURL.host?.lowercased() {
+                webView.load(URLRequest(url: url))
+            } else {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Memos"
+        alert.informativeText = message
+        alert.addButton(withTitle: "好")
+        alert.beginSheetModal(for: window) { _ in completionHandler() }
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "确认操作"
+        alert.informativeText = message
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { resp in
+            completionHandler(resp == .alertFirstButtonReturn)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = prompt
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = defaultText ?? ""
+        alert.accessoryView = field
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { resp in
+            completionHandler(resp == .alertFirstButtonReturn ? field.stringValue : nil)
+        }
+    }
+}
+
+private extension Double {
+    var roundedToTenth: Double {
+        (self * 10.0).rounded() / 10.0
     }
 }
 
