@@ -418,10 +418,14 @@ final class MemosUpdateChecker {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSMenuItemValidation {
     var window: NSWindow!
     var webView: WKWebView!
     var themeMenuItems: [MemosTheme: NSMenuItem] = [:]
+
+    /// 跟踪主 Frame 发起的 WKNavigation，过滤子 Frame（如笔记内失效 iframe）的加载报错
+    private var activeMainFrameNavigations: Set<ObjectIdentifier> = []
+    private var expectingMainFrameProvisionalNavigation = false
 
     private let defaultServerURLString = "http://192.168.5.99:5230/"
     private let serverURLKey = "MemosAppServerURL"
@@ -457,15 +461,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     private static func validatedServerURL(from raw: String) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let url = URL(string: trimmed),
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if !trimmed.contains("://") {
+            trimmed = "http://" + trimmed
+        }
+        guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"),
               let host = url.host, !host.isEmpty else {
             return nil
         }
         return url
+    }
+
+    private static func effectivePort(for url: URL) -> Int? {
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "http": return 80
+        case "https": return 443
+        default: return nil
+        }
+    }
+
+    private func isSameOriginAsHome(_ url: URL) -> Bool {
+        let home = homeURL
+        return url.scheme?.lowercased() == home.scheme?.lowercased()
+            && url.host?.lowercased() == home.host?.lowercased()
+            && Self.effectivePort(for: url) == Self.effectivePort(for: home)
+    }
+
+    private func loadMainFrame(_ request: URLRequest) {
+        if let nav = webView.load(request) {
+            activeMainFrameNavigations.insert(ObjectIdentifier(nav))
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -507,7 +536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             object: nil
         )
 
-        webView.load(URLRequest(url: homeURL))
+        loadMainFrame(URLRequest(url: homeURL))
         buildMenu()
         MemosUpdateChecker.shared.checkInBackgroundIfNeeded()
     }
@@ -593,6 +622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         alert.addButton(withTitle: "保存并连接")
         alert.addButton(withTitle: "恢复默认")
         alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = field
 
         let resp = alert.runModal()
         if resp == .alertFirstButtonReturn {
@@ -606,11 +636,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 return
             }
             homeURL = url
-            webView.load(URLRequest(url: url))
+            loadMainFrame(URLRequest(url: url))
         } else if resp == .alertSecondButtonReturn {
             let defURL = URL(string: defaultServerURLString)!
             homeURL = defURL
-            webView.load(URLRequest(url: defURL))
+            loadMainFrame(URLRequest(url: defURL))
         }
     }
 
@@ -675,6 +705,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let viewItem = NSMenuItem()
         mainMenu.addItem(viewItem)
         let viewMenu = NSMenu(title: "显示")
+        let back = NSMenuItem(title: "后退", action: #selector(goBack), keyEquivalent: "[")
+        back.target = self
+        viewMenu.addItem(back)
+        let forward = NSMenuItem(title: "前进", action: #selector(goForward), keyEquivalent: "]")
+        forward.target = self
+        viewMenu.addItem(forward)
+        viewMenu.addItem(.separator())
         let reload = NSMenuItem(title: "重新加载", action: #selector(reloadPage), keyEquivalent: "r")
         reload.target = self
         viewMenu.addItem(reload)
@@ -683,7 +720,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         home.target = self
         viewMenu.addItem(home)
         viewMenu.addItem(.separator())
-        let zin = NSMenuItem(title: "放大", action: #selector(zoomIn), keyEquivalent: "+")
+        let zin = NSMenuItem(title: "放大", action: #selector(zoomIn), keyEquivalent: "=")
         zin.target = self
         viewMenu.addItem(zin)
         let zout = NSMenuItem(title: "缩小", action: #selector(zoomOut), keyEquivalent: "-")
@@ -721,31 +758,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         NSApp.mainMenu = mainMenu
     }
 
+    @objc func goBack() {
+        if webView.canGoBack, let nav = webView.goBack() {
+            activeMainFrameNavigations.insert(ObjectIdentifier(nav))
+        }
+    }
+
+    @objc func goForward() {
+        if webView.canGoForward, let nav = webView.goForward() {
+            activeMainFrameNavigations.insert(ObjectIdentifier(nav))
+        }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(goBack):
+            return webView?.canGoBack ?? false
+        case #selector(goForward):
+            return webView?.canGoForward ?? false
+        default:
+            return true
+        }
+    }
+
     @objc func reloadPage() {
         if webView.url == nil || webView.url?.scheme == "about" {
-            webView.load(URLRequest(url: homeURL))
-        } else {
-            webView.reload()
+            loadMainFrame(URLRequest(url: homeURL))
+        } else if let nav = webView.reload() {
+            activeMainFrameNavigations.insert(ObjectIdentifier(nav))
         }
     }
 
     @objc func goHome() {
-        webView.load(URLRequest(url: homeURL))
+        loadMainFrame(URLRequest(url: homeURL))
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     // MARK: - WKNavigationDelegate
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if expectingMainFrameProvisionalNavigation {
+            expectingMainFrameProvisionalNavigation = false
+            if let nav = navigation {
+                activeMainFrameNavigations.insert(ObjectIdentifier(nav))
+            }
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        webView.evaluateJavaScript(makeThemeJS(for: currentTheme), completionHandler: nil)
+        if let nav = navigation {
+            activeMainFrameNavigations.remove(ObjectIdentifier(nav))
+            webView.evaluateJavaScript(makeThemeJS(for: currentTheme), completionHandler: nil)
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard let nav = navigation,
+              activeMainFrameNavigations.remove(ObjectIdentifier(nav)) != nil else { return }
         handleLoadError(error)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard let nav = navigation,
+              activeMainFrameNavigations.remove(ObjectIdentifier(nav)) != nil else { return }
         handleLoadError(error)
     }
 
@@ -809,16 +885,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
-    // 外部链接用默认浏览器打开
+    // 外部链接（非 http/https/about scheme 或不同 scheme/host/port）统一交由系统默认应用或浏览器打开
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if navigationAction.navigationType == .linkActivated,
-           let url = navigationAction.request.url,
-           let host = url.host,
-           host.lowercased() != homeURL.host?.lowercased() {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+
+        if let scheme = url.scheme?.lowercased(),
+           scheme != "http" && scheme != "https" && scheme != "about" {
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
+        }
+
+        if navigationAction.navigationType == .linkActivated,
+           url.scheme?.lowercased() != "about",
+           !isSameOriginAsHome(url) {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+
+        if navigationAction.targetFrame?.isMainFrame == true {
+            expectingMainFrameProvisionalNavigation = true
         }
         decisionHandler(.allow)
     }
@@ -843,8 +934,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url {
-            if let host = url.host, host.lowercased() == homeURL.host?.lowercased() {
-                webView.load(URLRequest(url: url))
+            if isSameOriginAsHome(url) {
+                loadMainFrame(URLRequest(url: url))
             } else {
                 NSWorkspace.shared.open(url)
             }
@@ -892,6 +983,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         alert.accessoryView = field
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = field
         alert.beginSheetModal(for: window) { resp in
             completionHandler(resp == .alertFirstButtonReturn ? field.stringValue : nil)
         }
